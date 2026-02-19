@@ -1,0 +1,25 @@
+[gd_scene format=3 uid="uid://rwsp1gdoih1c"]
+
+[ext_resource type="Script" uid="uid://cmg0bw4740xre" path="res://game.gd" id="1_game"]
+[ext_resource type="Script" uid="uid://bun854ylg0l7a" path="res://orbit_camera.gd" id="2_cam"]
+
+[sub_resource type="VoxelMesherTransvoxel" id="VoxelMesherTransvoxel_e2o6t"]
+
+[node name="Game" type="Node3D" unique_id=2118821218]
+script = ExtResource("1_game")
+
+[node name="DirectionalLight3D" type="DirectionalLight3D" parent="." unique_id=1799547422]
+transform = Transform3D(0.939693, -0.241845, 0.241845, 0, 0.707107, 0.707107, -0.34202, -0.664463, 0.664463, 0, 20, 0)
+shadow_enabled = true
+
+[node name="VoxelTerrain" type="VoxelTerrain" parent="." unique_id=1559228766]
+mesher = SubResource("VoxelMesherTransvoxel_e2o6t")
+
+[node name="Camera3D" type="Camera3D" parent="." unique_id=258416187]
+transform = Transform3D(-4.371139e-08, 0, 1, 0, 1, 0, -1, 0, -4.371139e-08, 5, 1, 0)
+current = true
+script = ExtResource("2_cam")
+
+[node name="VoxelViewer" type="VoxelViewer" parent="Camera3D" unique_id=888633015]
+view_distance = 1100
+transform = Transform3D(-4.371139e-08, 0, -1, 0, 1, 0, 1, 0, -4.371139e-08, 0, 0, 0)
