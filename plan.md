@@ -30,12 +30,13 @@ A 3D voxel-based plant growth and disease defense game. Player controls a single
 6. ✓ Branch thickness — `BranchSegment` tree tracking living tip pressure; segments thicken via `TIPS_PER_RADIUS=20` threshold; cross-section painted as Manhattan disk perpendicular to growth direction
 7. ✓ Leaves — golden-angle phyllotaxis on radius-1 branches; spine (wood) + blade (leaf voxels) + rounded end cap; see growth.md for full description
 
+8. ✓ Roots — plagiotropic tips (voxel type 3, dark brown); spread sideways with `ROOT_INITIAL_TIPS=3` at 120° intervals; `ROOT_N=8`, `ROOT_B=4` for dense branching; `ROOT_TIPS_PER_RADIUS=40` / `ROOT_MAX_SEGMENT_RADIUS=2` for thin growth; gentle downward drift via `ROOT_GRAVITROPISM` clamped at `ROOT_MIN_Y=-6`.
+
 ## Phase 3: Biological Realism
 1. Gravitropism — upward bias on `dir` each tick (`k_g * Vector3.UP`), prevents downward-growing branches
 2. Energy model — leaves produce energy proportional to unobstructed upward view; energy flows basipetally; branch tips draw vigor from it
 3. Differential growth rate — step probability weighted by vigor; vigorous tips grow faster than shaded ones
 4. Pruning — tips below vigor threshold die; dead segments (no living descendants) shed voxels after a delay
-5. Roots — mirror of shoot system with positive gravitropism
 
 ## Phase 4: Player Input
 1. Click-to-target system — player marks voxel space for growth

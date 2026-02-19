@@ -17,11 +17,27 @@ const BRANCH_TWIST := 90.0  # degrees to rotate a new branch immediately after s
 const TIPS_PER_RADIUS := 20   # radius = ceil(tip_count / TIPS_PER_RADIUS); 1-3 tips → r1, 4-6 → r2, etc.
 const MAX_SEGMENT_RADIUS := 5 # cap to prevent runaway trunk thickening
 const BRANCH_DISTANCE := 10.0  # distance within a segment where the branch junction is marked (must be < N)
+const GRAVITROPISM := 0.02     # upward bias added to shoot dir each tick (antigravitropism)
 
 const LEAF_RATE := 4.0          # euclidean distance between leaf spawns on radius-1 branches
-const LEAF_SPINE_LENGTH := 3     # wood voxels in the leaf spine
-const LEAF_VOXEL_THICKNESS := 4  # leaf voxels on each side of the spine (blade half-width)
+const LEAF_SPINE_LENGTH := 2     # wood voxels in the leaf spine
+const LEAF_VOXEL_THICKNESS := 2  # leaf voxels on each side of the spine (blade half-width)
 const LEAF_GOLDEN_ANGLE := 137.508  # phyllotaxis golden angle (degrees)
+
+# Root growth parameters — all tunable from here
+const ROOT_N := 10.0              # euclidean distance between root branching events
+const ROOT_BRANCH_ANGLE := 65.0  # degrees a new root branch deviates from its parent
+const ROOT_B := 4                # root branches per branching event
+const ROOT_TWIST := 120.0         # degrees to rotate root branch_dir around growth dir per event
+const ROOT_BRANCH_TWIST := 0.0  # degrees to rotate a new root branch immediately after spawning
+const ROOT_TIPS_PER_RADIUS := 40 # roots thicken more slowly (need more tips per radius unit)
+const ROOT_MAX_SEGMENT_RADIUS := 2
+const ROOT_BRANCH_DISTANCE := 6.0
+const ROOT_INITIAL_TIPS := 4     # number of root tips spawned from seed (spread evenly around)
+const ROOT_INITIAL_DOWNWARD := 0  # y-component before normalising (gentle initial downward tilt)
+const ROOT_GRAVITROPISM := 0.02  # downward bias added to dir each tick
+const ROOT_MIN_Y := -5.0        # roots die below this Y (no oxygen)
+const ROOT_MAX_Y := 0.0          # roots die above this Y (above ground)
 
 class GrowthTip:
 	var float_pos: Vector3    # continuous tip position in euclidean space
@@ -40,6 +56,9 @@ class GrowthTip:
 	var leaf_index: int = 0     # phyllotaxis counter: angle = leaf_index × LEAF_GOLDEN_ANGLE
 	var is_leaf: bool = false   # true → this is a leaf tip (spine + leaf voxels), not a branch tip
 	var spine_left: int = 0     # leaf tips only: wood spine voxels still to place
+	var tick: int = 0           # leaf tips only: counts steps since this tip started
+	var spine_voxels: Array[Vector3i] = []  # leaf tips only: spine positions in order of placement
+	var is_root: bool = false   # true → this is a root tip growing sideways/below ground
 
 class BranchSegment:
 	var voxels: Array[Vector3i] = []     # voxels placed by the owning tip, in order
@@ -48,6 +67,8 @@ class BranchSegment:
 	var tip_count: int = 1               # living tips in subtree (this segment + all descendants)
 	var radius: int = 1                  # current rendered radius (1 = single voxel)
 	var dir: Vector3 = Vector3.UP        # growth direction for cross-section orientation
+	var is_root: bool = false            # true → uses root thickening params and root voxel type
+	var voxel_type: int = 1              # voxel type to paint: 1=wood, 3=root
 
 var voxel_tool: VoxelTool
 var tips: Array[GrowthTip] = []
@@ -95,7 +116,12 @@ func _setup_terrain() -> void:
 	var leaf_model := VoxelBlockyModelCube.new()
 	leaf_model.set_material_override(0, leaf_mat)
 
-	library.models = [air, wood, leaf_model]  # 0=air, 1=wood, 2=leaf
+	var root_mat := StandardMaterial3D.new()
+	root_mat.albedo_color = Color(0.30, 0.15, 0.05)
+	var root_model := VoxelBlockyModelCube.new()
+	root_model.set_material_override(0, root_mat)
+
+	library.models = [air, wood, leaf_model, root_model]  # 0=air, 1=wood, 2=leaf, 3=root
 	library.bake()
 
 	var mesher := VoxelMesherBlocky.new()
@@ -123,6 +149,34 @@ func _setup_terrain() -> void:
 	root_segment = seed_seg
 	tips.append(seed_tip)
 
+	# Spawn ROOT_INITIAL_TIPS root tips growing sideways from the seed.
+	var rba_rad := deg_to_rad(ROOT_BRANCH_ANGLE)
+	for ri in range(ROOT_INITIAL_TIPS):
+		var angle := deg_to_rad(float(ri) * 360.0 / float(ROOT_INITIAL_TIPS))
+		var rdx := cos(angle)
+		var rdz := sin(angle)
+		var root_dir := Vector3(rdx, -ROOT_INITIAL_DOWNWARD, rdz).normalized()
+		# Perpendicular in the horizontal plane, 90° from root_dir.
+		var perp := Vector3(-rdz, 0.0, rdx).normalized()
+		var rt := GrowthTip.new()
+		rt.float_pos = Vector3(0.5, 0.0, 0.5)
+		rt.last_voxel = Vector3i(0, 0, 0)
+		rt.dir = root_dir
+		rt.is_root = true
+		rt.grace = 5.0
+		rt.branch_dir = (cos(rba_rad) * root_dir + sin(rba_rad) * perp).normalized()
+		var rt_seg := BranchSegment.new()
+		rt_seg.parent = root_segment
+		rt_seg.dir = root_dir
+		rt_seg.tip_count = 1
+		rt_seg.radius = 1
+		rt_seg.is_root = true
+		rt_seg.voxel_type = 3
+		rt.segment = rt_seg
+		root_segment.children.append(rt_seg)
+		_propagate_tip_count(root_segment, 1)
+		tips.append(rt)
+
 	var timer := Timer.new()
 	timer.wait_time = 0.5  # 2 ticks/second — slow enough to observe growth and support leaves
 	timer.autostart = false
@@ -143,20 +197,25 @@ func _propagate_tip_count(seg: BranchSegment, delta: int) -> void:
 	while cursor != null:
 		cursor.tip_count += delta
 		_check_and_apply_thickening(cursor)
-		cursor = cursor.parent
+		var next := cursor.parent
+		if cursor.is_root and next != null and not next.is_root:
+			break  # root tip counts don't flow into shoot segments
+		cursor = next
 
 
 func _check_and_apply_thickening(seg: BranchSegment) -> void:
-	var new_radius := mini(ceili(float(seg.tip_count) / float(TIPS_PER_RADIUS)), MAX_SEGMENT_RADIUS)
+	var tpr   := ROOT_TIPS_PER_RADIUS if seg.is_root else TIPS_PER_RADIUS
+	var max_r := ROOT_MAX_SEGMENT_RADIUS if seg.is_root else MAX_SEGMENT_RADIUS
+	var new_radius := mini(ceili(float(seg.tip_count) / float(tpr)), max_r)
 	new_radius = maxi(new_radius, 1)
 	if new_radius <= seg.radius:
 		return
 	seg.radius = new_radius
 	for v in seg.voxels:
-		_paint_voxel_cross_section(v, seg.dir, new_radius)
+		_paint_voxel_cross_section(v, seg.dir, new_radius, seg.voxel_type)
 
 
-func _paint_voxel_cross_section(voxel_pos: Vector3i, dir: Vector3, radius: int) -> void:
+func _paint_voxel_cross_section(voxel_pos: Vector3i, dir: Vector3, radius: int, voxel_type: int = 1) -> void:
 	if radius <= 1:
 		return
 	# Build two orthonormal vectors in the plane perpendicular to dir (Gram-Schmidt).
@@ -175,28 +234,49 @@ func _paint_voxel_cross_section(voxel_pos: Vector3i, dir: Vector3, radius: int) 
 				if offset == Vector3i.ZERO:
 					continue  # center already placed by the tip
 				var target := voxel_pos + offset
-				if voxel_tool.get_voxel(target) != 1:
-					voxel_tool.set_voxel(target, 1)
+				if voxel_type == 3 and target.y > ROOT_MAX_Y:
+					continue  # don't paint root voxels above ground
+				if voxel_tool.get_voxel(target) == 0:  # only paint air voxels
+					voxel_tool.set_voxel(target, voxel_type)
 
 
 func _step_tip(tip: GrowthTip) -> void:
 	if tip.is_leaf:
 		_step_leaf_tip(tip)
 		return
+	if tip.is_root and (tip.float_pos.y > ROOT_MAX_Y or tip.float_pos.y < ROOT_MIN_Y):
+		_propagate_tip_count(tip.segment, -1)
+		tips.erase(tip)
+		return
 	if total_voxels >= MAX_VOXELS:
 		return
+
+	# Gravitropism: roots drift down, shoots drift up.
+	if tip.is_root:
+		tip.dir = (tip.dir + Vector3(0.0, -ROOT_GRAVITROPISM, 0.0)).normalized()
+	else:
+		tip.dir = (tip.dir + Vector3(0.0, GRAVITROPISM, 0.0)).normalized()
+
+	var eff_n  := ROOT_N if tip.is_root else N
+	var eff_bd := ROOT_BRANCH_DISTANCE if tip.is_root else BRANCH_DISTANCE
+	var vtype  := 3 if tip.is_root else 1
+
 	tip.float_pos += tip.dir  # dir is unit vector → 1 euclidean unit/tick
+	if tip.is_root and (tip.float_pos.y > ROOT_MAX_Y or tip.float_pos.y < ROOT_MIN_Y):
+		_propagate_tip_count(tip.segment, -1)
+		tips.erase(tip)
+		return
 	tip.dist += 1.0
 	tip.grace = maxf(0.0, tip.grace - 1.0)
-	# Mark branch junction the first time dist crosses BRANCH_DISTANCE.
+	# Mark branch junction the first time dist crosses eff_bd.
 	# tip.last_voxel is always the last voxel added to segment.voxels, so branch_seg_idx is valid.
-	if tip.branch_seg_idx == -1 and tip.dist >= BRANCH_DISTANCE \
+	if tip.branch_seg_idx == -1 and tip.dist >= eff_bd \
 			and not tip.segment.voxels.is_empty():
 		tip.branch_voxel = tip.last_voxel
 		tip.branch_seg_idx = tip.segment.voxels.size() - 1
 	var target := Vector3i(floori(tip.float_pos.x), floori(tip.float_pos.y), floori(tip.float_pos.z))
 	if target == tip.last_voxel:
-		if tip.dist >= N:
+		if tip.dist >= eff_n:
 			_branch(tip)
 		return
 	# Build a random shortest path from last_voxel to target (one axis step at a time).
@@ -214,15 +294,17 @@ func _step_tip(tip: GrowthTip) -> void:
 			tip.float_pos -= tip.dir
 			tip.dist -= 1.0
 			return
-		if voxel_tool.get_voxel(current) == 1:
+		var existing := voxel_tool.get_voxel(current)
+		var is_solid := (existing == 1) if not tip.is_root else (existing == 1 or existing == 3)
+		if is_solid:
 			if tip.grace > 0.0:
 				continue  # skip this voxel during grace period
 			print("COLLISION depth=%d branch#=%d pos=%v dir=%v dist=%.1f collided_at=%v" % [tip.depth, tip.branch_count, tip.float_pos, tip.dir, tip.dist, current])
 			_propagate_tip_count(tip.segment, -1)
-			tips.erase(tip)  # collided with existing branch, tip dies
+			tips.erase(tip)  # collided with existing branch/root, tip dies
 			return
-		voxel_tool.set_voxel(current, 1)
-		if voxel_tool.get_voxel(current) != 1:
+		voxel_tool.set_voxel(current, vtype)
+		if voxel_tool.get_voxel(current) != vtype:
 			tip.float_pos -= tip.dir  # undo, retry next tick
 			tip.dist -= 1.0
 			return
@@ -230,15 +312,15 @@ func _step_tip(tip: GrowthTip) -> void:
 		total_voxels += 1
 		tip.segment.voxels.append(current)
 		if tip.segment.radius > 1:
-			_paint_voxel_cross_section(current, tip.segment.dir, tip.segment.radius)
-	# Leaf spawning: only on thin (radius-1) branches
-	if tip.segment.radius == 1:
+			_paint_voxel_cross_section(current, tip.segment.dir, tip.segment.radius, tip.segment.voxel_type)
+	# Leaf spawning: only on thin (radius-1) non-root branches
+	if not tip.is_root and tip.segment.radius == 1:
 		tip.leaf_dist += 1.0
 		if tip.leaf_dist >= LEAF_RATE:
 			tip.leaf_dist = 0.0
 			_spawn_leaf(tip)
 
-	if tip.dist >= N:
+	if tip.dist >= eff_n:
 		_branch(tip)
 
 
@@ -246,13 +328,21 @@ func _branch(tip: GrowthTip) -> void:
 	tip.dist = 0.0
 	tip.branch_count += 1
 	var d := tip.dir
-	var ba_rad := deg_to_rad(BRANCH_ANGLE)
 
-	print("BRANCH depth=%d branch#=%d dir=%v branch_dir=%v" % [tip.depth, tip.branch_count, d, tip.branch_dir])
-	assert(abs(tip.branch_dir.length() - 1.0) < 0.001, "branch_dir not unit at entry")
-	assert(abs(d.length() - 1.0) < 0.001, "dir not unit at entry")
-	var angle_bd := rad_to_deg(acos(clampf(d.dot(tip.branch_dir), -1.0, 1.0)))
-	print("  angle(dir, branch_dir)=%.2f deg (should be %.2f)" % [angle_bd, BRANCH_ANGLE])
+	# Select constants based on whether this is a root or shoot tip.
+	var eff_ba          := ROOT_BRANCH_ANGLE if tip.is_root else BRANCH_ANGLE
+	var eff_b           := ROOT_B if tip.is_root else B
+	var eff_twist       := ROOT_TWIST if tip.is_root else TWIST
+	var eff_branch_twist := ROOT_BRANCH_TWIST if tip.is_root else BRANCH_TWIST
+	var ba_rad          := deg_to_rad(eff_ba)
+	var vtype           := 3 if tip.is_root else 1
+
+	if not tip.is_root:
+		print("BRANCH depth=%d branch#=%d dir=%v branch_dir=%v" % [tip.depth, tip.branch_count, d, tip.branch_dir])
+		assert(abs(tip.branch_dir.length() - 1.0) < 0.001, "branch_dir not unit at entry")
+		assert(abs(d.length() - 1.0) < 0.001, "dir not unit at entry")
+		var angle_bd := rad_to_deg(acos(clampf(d.dot(tip.branch_dir), -1.0, 1.0)))
+		print("  angle(dir, branch_dir)=%.2f deg (should be %.2f)" % [angle_bd, eff_ba])
 
 	# Fallback: if junction was never marked (only if BRANCH_DISTANCE >= N), treat tip as junction.
 	if tip.branch_seg_idx == -1:
@@ -271,6 +361,8 @@ func _branch(tip: GrowthTip) -> void:
 	ext_seg.dir = tip.dir
 	ext_seg.tip_count = 1   # the continuing parent tip
 	ext_seg.radius = 1
+	ext_seg.is_root = tip.is_root
+	ext_seg.voxel_type = vtype
 	var split_at := tip.branch_seg_idx + 1
 	ext_seg.voxels = old_seg.voxels.slice(split_at)
 	old_seg.voxels = old_seg.voxels.slice(0, split_at)
@@ -281,15 +373,16 @@ func _branch(tip: GrowthTip) -> void:
 	tip.branch_voxel = Vector3i.ZERO
 	tip.branch_seg_idx = -1
 
-	# apply BRANCH_TWIST to the parent so that the branches alternate directions for B > 1
-	tip.dir = _twist_axis(tip.dir, d, BRANCH_TWIST)
+	# Apply eff_branch_twist to the parent so that the branches alternate directions for B > 1.
+	tip.dir = _twist_axis(tip.dir, d, eff_branch_twist)
 
-	for k in range(B):
-		var b := tip.branch_dir  # invariant: angle(b, d) == BRANCH_ANGLE
+	for k in range(eff_b):
+		var b := tip.branch_dir  # invariant: angle(b, d) == eff_ba
 
 		# Component of parent dir d in the plane perpendicular to b.
 		var d_proj := d - b * b.dot(d)
-		print("  k=%d b=%v d_proj_len=%.4f" % [k, b, d_proj.length()])
+		if not tip.is_root:
+			print("  k=%d b=%v d_proj_len=%.4f" % [k, b, d_proj.length()])
 		assert(d_proj.length() > 0.0001, "d is parallel to b — ortho undefined")
 		var ortho := d_proj.normalized()
 
@@ -299,11 +392,12 @@ func _branch(tip: GrowthTip) -> void:
 		child.dir = b
 		child.branch_dir = (cos(ba_rad) * b - sin(ba_rad) * ortho).normalized()
 		child.depth = tip.depth + 1
+		child.is_root = tip.is_root
 		tips.append(child)
 
 		# Twist the new branch immediately after spawning to alter its orientation.
-		child.dir = _twist_axis(child.dir, child.dir, BRANCH_TWIST)
-		child.branch_dir = _twist_axis(child.branch_dir, child.dir, BRANCH_TWIST)
+		child.dir = _twist_axis(child.dir, child.dir, eff_branch_twist)
+		child.branch_dir = _twist_axis(child.branch_dir, child.dir, eff_branch_twist)
 
 		# Create a segment for this child; attach to old_seg (the pre-branch trunk segment).
 		var child_seg := BranchSegment.new()
@@ -311,20 +405,24 @@ func _branch(tip: GrowthTip) -> void:
 		child_seg.dir = child.dir
 		child_seg.tip_count = 1  # this one new tip
 		child_seg.radius = 1
+		child_seg.is_root = tip.is_root
+		child_seg.voxel_type = vtype
 		old_seg.children.append(child_seg)
 		child.segment = child_seg
 		_propagate_tip_count(old_seg, 1)  # +1 up the trunk chain for each new tip
 
-		var twisted := _twist_axis(b, d, TWIST)
-		print("  twist: b=%v -> twisted=%v (dot=%.4f, should change)" % [b, twisted, b.dot(twisted)])
+		var twisted := _twist_axis(b, d, eff_twist)
+		if not tip.is_root:
+			print("  twist: b=%v -> twisted=%v (dot=%.4f, should change)" % [b, twisted, b.dot(twisted)])
 		assert(abs(twisted.length() - 1.0) < 0.001, "twisted not unit")
 
-		# Twist parent's branch_dir by TWIST around parent's growth direction.
+		# Twist parent's branch_dir by eff_twist around parent's growth direction.
 		# For B > 1 this shifts the starting direction for the next child.
 		tip.branch_dir = twisted
 
-	print("  parent branch_dir after=%v" % tip.branch_dir)
-	print("  child.dir=%v child.branch_dir=%v" % [tips[-1].dir, tips[-1].branch_dir])
+	if not tip.is_root:
+		print("  parent branch_dir after=%v" % tip.branch_dir)
+		print("  child.dir=%v child.branch_dir=%v" % [tips[-1].dir, tips[-1].branch_dir])
 
 
 func _twist_axis(axis: Vector3, around: Vector3, angle_deg: float) -> Vector3:
@@ -359,48 +457,50 @@ func _step_leaf_tip(tip: GrowthTip) -> void:
 		tips.erase(tip)
 		return
 
-	if tip.spine_left <= 0:
-		tips.erase(tip)
-		return
-
-	tip.float_pos += tip.dir
-	var pos := Vector3i(floori(tip.float_pos.x), floori(tip.float_pos.y), floori(tip.float_pos.z))
-
-	# Spine voxel (wood).
-	if voxel_tool.get_voxel(pos) == 0:
-		voxel_tool.set_voxel(pos, 1)
-		total_voxels += 1
-	tip.last_voxel = pos
-	tip.spine_left -= 1
-
 	var d := tip.dir
 	var u := d.cross(Vector3.UP).normalized() if abs(d.dot(Vector3.UP)) < 0.9 \
 		else d.cross(Vector3.RIGHT).normalized()
-	var side    := Vector3i(roundi(u.x), roundi(u.y), roundi(u.z))
-	var forward := Vector3i(roundi(d.x), roundi(d.y), roundi(d.z))
+	var side := Vector3i(roundi(u.x), roundi(u.y), roundi(u.z))
 
-	# Leaf voxels on both sides of this spine voxel.
+	# Expand leaf blade: at tick T, place voxels at width j from spine_voxels[T - j].
+	# This creates a diagonal wave: each spine voxel expands one step outward per tick.
 	if side != Vector3i.ZERO:
 		for j in range(1, LEAF_VOXEL_THICKNESS + 1):
-			for s: Vector3i in [side * j, -side * j]:
-				if total_voxels >= MAX_VOXELS:
-					return
-				var leaf_pos := pos + s
-				if voxel_tool.get_voxel(leaf_pos) == 0:
-					voxel_tool.set_voxel(leaf_pos, 2)
-					total_voxels += 1
-
-	# End cap: rounded tip extending LEAF_VOXEL_THICKNESS steps forward.
-	# Include offset (i*forward + j*side) where Euclidean distance <= LEAF_VOXEL_THICKNESS.
-	if tip.spine_left == 0:
-		if forward != Vector3i.ZERO:
-			for i in range(1, LEAF_VOXEL_THICKNESS + 1):
-				for j in range(-LEAF_VOXEL_THICKNESS, LEAF_VOXEL_THICKNESS + 1):
-					if sqrt(float(i * i + j * j)) <= float(LEAF_VOXEL_THICKNESS):
-						if total_voxels >= MAX_VOXELS:
-							break
-						var leaf_pos := pos + forward * i + side * j
+			var idx := tip.tick - j
+			if idx >= 0 and idx < tip.spine_voxels.size():
+				for s: Vector3i in [side * j, -side * j]:
+					if total_voxels < MAX_VOXELS:
+						var leaf_pos: Vector3i = tip.spine_voxels[idx] + s
 						if voxel_tool.get_voxel(leaf_pos) == 0:
 							voxel_tool.set_voxel(leaf_pos, 2)
 							total_voxels += 1
+
+	# End cap: grows forward from the last spine voxel, simultaneous with remaining blade expansion.
+	if tip.spine_left == 0 and not tip.spine_voxels.is_empty():
+		var forward := Vector3i(roundi(d.x), roundi(d.y), roundi(d.z))
+		var cap_i := tip.tick - tip.spine_voxels.size() + 1
+		if cap_i >= 1 and cap_i <= LEAF_VOXEL_THICKNESS and forward != Vector3i.ZERO:
+			for j in range(-LEAF_VOXEL_THICKNESS, LEAF_VOXEL_THICKNESS + 1):
+				if sqrt(float(cap_i * cap_i + j * j)) <= float(LEAF_VOXEL_THICKNESS):
+					if total_voxels < MAX_VOXELS:
+						var cap_pos: Vector3i = tip.spine_voxels[-1] + forward * cap_i + side * j
+						if voxel_tool.get_voxel(cap_pos) == 0:
+							voxel_tool.set_voxel(cap_pos, 2)
+							total_voxels += 1
+
+	# Advance spine one voxel (simultaneous with blade expansion above).
+	if tip.spine_left > 0:
+		tip.float_pos += tip.dir
+		var pos := Vector3i(floori(tip.float_pos.x), floori(tip.float_pos.y), floori(tip.float_pos.z))
+		if voxel_tool.get_voxel(pos) == 0:
+			voxel_tool.set_voxel(pos, 1)
+			total_voxels += 1
+		tip.spine_voxels.append(pos)
+		tip.last_voxel = pos
+		tip.spine_left -= 1
+
+	tip.tick += 1
+
+	# Done when every spine voxel has been fully expanded to LEAF_VOXEL_THICKNESS.
+	if tip.spine_left == 0 and tip.tick >= tip.spine_voxels.size() + LEAF_VOXEL_THICKNESS:
 		tips.erase(tip)

@@ -42,6 +42,7 @@ Each tip carries:
 - `leaf_index` — phyllotaxis counter; the next leaf will be spawned at angle `leaf_index × LEAF_GOLDEN_ANGLE` around the branch axis.
 - `is_leaf` — if `true` this is a leaf tip (spine + blade), not a branch tip.
 - `spine_left` — leaf tips only: wood spine voxels still to place; tip erases itself when this reaches 0.
+- `blade_j` — leaf tips only: tracks the current expansion phase. `0` = spine mode, `> 0` = blade expanding outward (current width step j), `< 0` = end cap advancing forward (current row i = `-blade_j`).
 
 ---
 
@@ -125,8 +126,6 @@ The parent tip **survives** the branching event unchanged in direction; only `di
 
 ## Leaf System
 
-- leaf growth currently does not look natural. A whole row of leaf voxel appears at once.
-
 ### Overview
 
 Leaves are spawned only on **radius-1 branches** (thin terminal growth). Each branch tip tracks `leaf_dist`; when it reaches `LEAF_RATE` a new leaf tip is spawned and `leaf_dist` resets. The rotation angle around the branch axis is `leaf_index × LEAF_GOLDEN_ANGLE`, giving golden-angle phyllotaxis.
@@ -135,12 +134,15 @@ Leaves are spawned only on **radius-1 branches** (thin terminal growth). Each br
 
 `_spawn_leaf(parent)` builds an orthonormal frame perpendicular to `parent.dir`, computes the phyllotaxis angle for this leaf, and creates a `GrowthTip` with `is_leaf = true` and `spine_left = LEAF_SPINE_LENGTH`. The leaf tip's `dir` is the computed spine direction (outward from the branch axis). `segment` is `null`.
 
-`_step_leaf_tip` runs each tick instead of the normal branch step:
+`_step_leaf_tip` runs each tick instead of the normal branch step and operates in one of three modes driven by `blade_j`:
 
-1. Advance `float_pos` one step in `tip.dir` and place a **wood** voxel (type 1) — the spine.
-2. Compute the side direction `u = dir × UP` (or `dir × RIGHT` if nearly vertical).
-3. Place **leaf** voxels (type 2) at `pos ± side × j` for `j = 1 … LEAF_VOXEL_THICKNESS`.
-4. When `spine_left` reaches 0, place the **end cap**: leaf voxels at `i·forward + j·side` for all integer `(i, j)` where `sqrt(i² + j²) ≤ LEAF_VOXEL_THICKNESS` and `i ≥ 1`. Then erase the tip.
+**Spine mode** (`blade_j == 0`): Advance `float_pos` one step in `tip.dir` and place a **wood** voxel (type 1). Compute the side direction `u = dir × UP` (or `dir × RIGHT` if nearly vertical). Place the j=1 **leaf** voxels (type 2) immediately adjacent on both sides (`pos ± side`). Set `blade_j = 2` to begin blade expansion next tick.
+
+**Blade mode** (`blade_j > 0`): Place leaf voxels at `last_voxel ± side × blade_j`, then increment `blade_j`. When `blade_j > LEAF_VOXEL_THICKNESS`, transition: if `spine_left == 0` set `blade_j = -1` (enter end cap), else set `blade_j = 0` (return to spine mode).
+
+**End cap mode** (`blade_j < 0`): With `cap_i = -blade_j`, place all leaf voxels at `last_voxel + forward × cap_i + side × j` where `sqrt(cap_i² + j²) ≤ LEAF_VOXEL_THICKNESS`. Decrement `blade_j`. When `-blade_j > LEAF_VOXEL_THICKNESS` the tip erases itself.
+
+This spreads one leaf's growth across `(LEAF_SPINE_LENGTH × (LEAF_VOXEL_THICKNESS - 1)) + LEAF_VOXEL_THICKNESS` additional ticks, so the blade widens outward visibly rather than materialising all at once.
 
 ### Leaf shape (LEAF_SPINE_LENGTH = 2, LEAF_VOXEL_THICKNESS = 2)
 
